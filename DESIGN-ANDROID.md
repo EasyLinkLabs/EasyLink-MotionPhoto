@@ -72,6 +72,9 @@ Using a basename ending in `MP` helps Android gallery discovery.
 | huawei, honor | Experimental LIVE_ back-reference, millisecond marker and end record |
 
 All targets retain the source video encoding, tracks and sample bytes.
+A supplied vivo UUID stays in the movie. When the writer appends its own
+sharing UUID, it records that decision in an EasyLink XMP property so the
+extractor can distinguish it from an original sidecar record.
 The returned profile identifies the observed envelope. In particular,
 `microvideo` does not uniquely identify a manufacturer, and `oplus` covers
 both OPPO and OnePlus. Older separate-file captures can be supplied to

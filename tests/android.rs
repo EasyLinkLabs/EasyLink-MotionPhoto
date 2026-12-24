@@ -230,3 +230,34 @@ fn reject_missing_video_chunks_even_with_a_complete_moov() {
     assert_eq!(video_mime(&clip), None);
     assert!(inspect(&[jpeg(&[]), clip].concat()).is_none());
 }
+
+#[test]
+fn repeated_same_target_pack_is_stable() {
+    let mp4 = movie(b"vide");
+    let first = pack(&jpeg(&[]), &mp4, Some(42), "google").unwrap();
+    let mut latest = first.clone();
+    for _ in 0..16 {
+        latest = pack(&latest, &mp4, Some(42), "google").unwrap();
+    }
+    assert_eq!(first, latest);
+}
+
+#[test]
+fn existing_vivo_uuid_is_part_of_the_supplied_movie() {
+    let still = jpeg(&[]);
+    let clip = movie(b"vide");
+    let vivo = pack(&still, &clip, Some(0), "vivo").unwrap();
+    let m = inspect(&vivo).unwrap();
+    // Exercise an existing sharing UUID byte-identical to the one our
+    // writer appends. The source sidecar must be recovered in full.
+    let sidecar = &vivo[m.video.start..];
+    assert!(sidecar.len() > clip.len());
+    for target in ["google", "vivo", "xiaomi", "oppo", "samsung", "huawei"] {
+        let packed = pack(&still, sidecar, None, target).unwrap();
+        let motion = inspect(&packed).unwrap();
+        if target == "google" {
+            assert_eq!(motion.format, "google");
+        }
+        assert_eq!(&packed[motion.video], sidecar);
+    }
+}

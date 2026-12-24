@@ -5,6 +5,7 @@ use roxmltree::{Document, Node};
 use std::ops::Range;
 
 const CAMERA: &str = "http://ns.google.com/photos/1.0/camera/";
+const EASYLINK: &str = "urn:easylink:motionphoto:1";
 const OPLUS: &str = "http://ns.oplus.com/photos/1.0/camera/";
 const VIVO: &str = "http://ns.vivo.com/photos/1.0/camera/";
 const CONTAINER: &str = "http://ns.google.com/photos/1.0/container/";
@@ -20,6 +21,7 @@ pub(crate) struct Hints {
     pub time: Option<u64>,
     pub gain: Option<usize>,
     pub profile: Option<Profile>,
+    pub added_uuid: bool,
 }
 
 fn property<'a>(n: Node<'a, '_>, ns: &str, key: &str) -> Option<&'a str> {
@@ -53,6 +55,7 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
     for n in doc.descendants().filter(Node::is_element) {
         if n.has_tag_name((RDF, "Description")) {
             let camera = |key| property(n, CAMERA, key);
+            result.added_uuid |= property(n, EASYLINK, "AddedSharingUUID") == Some("1");
             if let Some(v) = camera("MotionPhoto") {
                 result.disabled |= v != "1";
                 result.declared |= v == "1";
@@ -110,6 +113,7 @@ pub(crate) struct Metadata {
     pub video_mime: &'static str,
     pub padding: usize,
     pub timestamp: Option<u64>,
+    pub added_uuid: bool,
 }
 
 fn motion(ns: Option<&str>, key: &str) -> bool {
@@ -131,6 +135,7 @@ fn motion(ns: Option<&str>, key: &str) -> bool {
                 | "VideoLength"
                 | "MotionPhotoPrimaryPresentationTimestampUs"
         ) | (Some(VIVO), "VMotionPhotoVersion" | "VMediaKitVersion")
+            | (Some(EASYLINK), "AddedSharingUUID")
     )
 }
 
@@ -149,6 +154,13 @@ fn describe(mime: &str, gain: Option<usize>, meta: Option<&Metadata>) -> String 
             .timestamp
             .map_or_else(|| "-1".to_owned(), |n| n.to_string());
         s.push_str(&format!(r#" xmlns:GCamera="{CAMERA}" GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MotionPhotoPresentationTimestampUs="{time}""#));
+        if m.added_uuid {
+            // A native UUID is part of the supplied MP4. Only the UUID we
+            // add during this specific operation is a removable envelope.
+            s.push_str(&format!(
+                r#" xmlns:elmp="{EASYLINK}" elmp:AddedSharingUUID="1""#
+            ));
+        }
         match m.profile {
             Profile::Oplus => s.push_str(&format!(r#" xmlns:OpCamera="{OPLUS}" OpCamera:MotionPhotoOwner="oplus" OpCamera:OLivePhotoVersion="2" OpCamera:VideoLength="{len}" OpCamera:MotionPhotoPrimaryPresentationTimestampUs="{time}""#)),
             Profile::Vivo => s.push_str(&format!(r#" xmlns:VCamera="{VIVO}" VCamera:VMotionPhotoVersion="1""#)),
@@ -193,6 +205,22 @@ pub(crate) fn rewrite(
     let mut edits: Vec<Range<usize>> = Vec::new();
     for n in root.descendants().filter(Node::is_element) {
         let tag = n.tag_name();
+        // A directory emitted in its own description must be replaced as
+        // a unit. Leaving its empty wrapper would grow XMP on every repack.
+        if n.has_tag_name((RDF, "Description"))
+            && n.children()
+                .any(|c| c.has_tag_name((CONTAINER, "Directory")))
+            && n.children().all(|c| {
+                c.has_tag_name((CONTAINER, "Directory"))
+                    || (c.is_text() && c.text().is_some_and(|v| v.trim().is_empty()))
+            })
+            && n.attributes().all(|a| {
+                motion(a.namespace(), a.name())
+                    || (a.namespace() == Some(RDF) && a.name() == "about" && a.value().is_empty())
+            })
+        {
+            edits.push(n.range());
+        }
         if n.has_tag_name((CONTAINER, "Directory")) {
             for child in n.descendants().filter(Node::is_element) {
                 if let Some(key) = property(child, ITEM, "Semantic") {

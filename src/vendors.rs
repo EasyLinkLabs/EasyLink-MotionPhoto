@@ -71,8 +71,18 @@ pub(crate) fn live_info(d: &[u8]) -> Option<(usize, Option<u64>)> {
     Some((start, time))
 }
 
+const SHARING_ID: &str = "motionphoto0000000easy_share";
+
+/// JSON key order can differ across builds. Check the sharing record's
+/// fixed identifier and terminator independently of serializer settings.
+pub(crate) fn sharing_uuid(record: &[u8]) -> bool {
+    record
+        .strip_suffix(VIVO_END)
+        .is_some_and(|body| body.ends_with(SHARING_ID.as_bytes()))
+}
+
 pub(crate) fn vivo() -> Result<Vec<u8>, String> {
-    let id = "motionphoto0000000easy_share";
+    let id = SHARING_ID;
     let json = serde_json::json!({
         "com.vivo.gallery.livePhoto.otherPhone.MotionRotationOffset": 0,
         "com.vivo.gallery.livePhoto.otherPhone.MotionRotationCheck": 1,

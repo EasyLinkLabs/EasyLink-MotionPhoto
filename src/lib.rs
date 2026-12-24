@@ -181,8 +181,13 @@ pub fn inspect(data: &[u8]) -> Option<Motion> {
                 time = ms;
             }
         } else if let Some(footer) = vendors::vivo_footer(&bytes[..length]) {
-            if profile == Profile::Vivo || hints.profile.is_none() {
+            if !hints.declared && hints.profile.is_none() {
                 profile = Profile::Vivo;
+            }
+            if profile == Profile::Vivo
+                && hints.added_uuid
+                && vendors::sharing_uuid(&bytes[footer..length])
+            {
                 size = footer;
             }
         }
@@ -275,6 +280,7 @@ pub fn pack(
         video_mime: mime,
         padding: if heif { 8 } else { prefix.len() },
         timestamp: timestamp_us,
+        added_uuid: profile == Profile::Vivo && !suffix.is_empty(),
     };
     let mut out = edit(still, Some(&metadata))?;
     if heif {
@@ -289,7 +295,7 @@ pub fn pack(
     out.extend_from_slice(prefix);
     out.extend_from_slice(video);
     out.extend(suffix);
-    if inspect(&out).is_none() {
+    if inspect(&out).and_then(|m| out.get(m.video)) != Some(video) {
         return Err("The assembled photo failed container validation".into());
     }
     Ok(out)
