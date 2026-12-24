@@ -1,0 +1,12 @@
+[package]
+name = "easylink-motionphoto"
+version = "0.12.3"
+edition = "2021"
+license = "Apache-2.0"
+description = "Inspect, extract, and package Motion Photos and paired Live Photos"
+
+[dependencies]
+memchr = "2"
+roxmltree = "0.20"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
