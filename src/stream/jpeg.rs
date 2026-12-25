@@ -161,7 +161,8 @@ impl Image {
         let mut exif = self.exif.clone();
         let mut changed = false;
         if let Some(data) = &mut exif {
-            changed = jpeg::retire_xmp(data)?;
+            changed = jpeg::repair_thumbnail(data);
+            changed |= jpeg::retire_xmp(data)?;
         }
         if let Some(id) = id {
             exif =

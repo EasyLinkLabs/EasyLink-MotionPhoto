@@ -191,6 +191,11 @@ fn vendor_directories_and_bounded_extended_atom() {
     assert!(contains(&oppo, "OpCamera:OLivePhotoVersion=\"2\""));
     let vivo = pack(&still, &movie, None, "vivo").unwrap();
     assert!(contains(&vivo, "uuidvivoMediaExtInfo"));
+    let offset = vivo.len() - inspect(&vivo).unwrap().video.start;
+    assert!(contains(
+        &vivo,
+        &format!(r#"GCamera:MicroVideoOffset="{offset}""#)
+    ));
     let huawei = pack(&still, &movie, None, "honor").unwrap();
     assert!(huawei[huawei.len() - 20..].starts_with(b"LIVE_"));
 }

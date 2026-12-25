@@ -173,8 +173,11 @@ fn describe(mime: &str, gain: Option<u64>, meta: Option<&Metadata>) -> String {
         match m.profile {
             Profile::Oplus => s.push_str(&format!(r#" xmlns:OpCamera="{OPLUS}" OpCamera:MotionPhotoOwner="oplus" OpCamera:OLivePhotoVersion="2" OpCamera:VideoLength="{len}" OpCamera:MotionPhotoPrimaryPresentationTimestampUs="{time}""#)),
             Profile::Vivo => s.push_str(&format!(r#" xmlns:VCamera="{VIVO}" VCamera:VMotionPhotoVersion="1""#)),
-            Profile::Legacy => s.push_str(&format!(r#" GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="{len}" GCamera:MicroVideoPresentationTimestampUs="{time}""#)),
             _ => {}
+        }
+        // vivo Gallery needs the EOF-relative offset including the sharing UUID.
+        if matches!(m.profile, Profile::Legacy | Profile::Vivo) {
+            s.push_str(&format!(r#" GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="{len}" GCamera:MicroVideoPresentationTimestampUs="{time}""#));
         }
     }
     s.push_str("><Container:Directory><rdf:Seq>");

@@ -138,6 +138,9 @@ impl Layout {
         let len = u16::try_from(2 + XMP.len() + xml.len())
             .map_err(|_| "XMP does not fit in a JPEG APP1 segment")?;
         let mut clean = d[..self.end].to_vec();
+        if let Some(r) = &self.exif {
+            repair_thumbnail(&mut clean[r.clone()]);
+        }
         // Some cameras duplicate the motion packet in TIFF tag 700. Retire
         // that IFD entry without shifting any pointed-to Exif data.
         if let (Some(tiff), Some((entry, field))) = (&self.exif, self.tiff_xmp(d)) {
@@ -317,4 +320,70 @@ pub(crate) fn retire_xmp(tiff: &mut [u8]) -> Result<bool, String> {
     tiff[field].fill(b' ');
     entry.remove(tiff);
     Ok(true)
+}
+
+// A shared JPEG may have lost part of its thumbnail. Disconnect invalid
+// JPEG IFD1 only. Never relocate the main IFD, MakerNote or image bytes.
+pub(crate) fn repair_thumbnail(d: &mut [u8]) -> bool {
+    let le = match d.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return false,
+    };
+    let Some(root) = long(d, 4, le).filter(|&v| v >= 8 && v < d.len()) else {
+        return false;
+    };
+    let Some(n) = short(d, root, le) else {
+        return false;
+    };
+    let link = root + 2 + 12 * usize::from(n);
+    let Some(next) = long(d, link, le).filter(|&v| v >= link + 4 && v < d.len()) else {
+        return false;
+    };
+    let Some(count) = short(d, next, le) else {
+        return false;
+    };
+    let end = next + 2 + 12 * usize::from(count);
+    if long(d, end, le) != Some(0) {
+        return false;
+    }
+    let mut offset = None;
+    let mut size = None;
+    let mut bad = false;
+    for i in (next + 2..end).step_by(12) {
+        if long(d, i + 4, le) != Some(1) {
+            continue;
+        }
+        let value = long(d, i + 8, le);
+        match (short(d, i, le), short(d, i + 2, le)) {
+            (Some(513), Some(4)) => offset = value,
+            (Some(514), Some(4)) => size = value,
+            (Some(282 | 283), Some(5)) => bad |= value.is_some_and(|v| v > d.len() - 8),
+            _ => {}
+        }
+    }
+    let (Some(start), Some(len)) = (offset, size) else {
+        return false;
+    };
+    if bad || start > d.len() || len > d.len() - start {
+        d[link..link + 4].fill(0);
+        return true;
+    }
+    false
+}
+
+#[test]
+fn only_disconnect_broken_thumbnail() {
+    let mut d = b"MM\0*\0\0\0\x08\0\0\0\0\0\x0e\0\x03".to_vec();
+    for (tag, kind, value) in [(513u16, 4u16, 64u32), (514, 4, 4), (282, 5, 56)] {
+        d.extend(tag.to_be_bytes());
+        d.extend(kind.to_be_bytes());
+        d.extend(1u32.to_be_bytes());
+        d.extend(value.to_be_bytes());
+    }
+    d.resize(68, 0);
+    assert!(!repair_thumbnail(&mut d));
+    d[51] = 69;
+    assert!(repair_thumbnail(&mut d));
+    assert_eq!(&d[10..14], &[0; 4]);
 }
