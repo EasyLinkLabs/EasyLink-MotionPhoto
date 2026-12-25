@@ -63,7 +63,7 @@ fn read_id(d: &[u8], meta: Atom) -> Option<String> {
     super::content_id(value.get(8..)?)
 }
 
-pub(super) fn identifier(d: &[u8]) -> Option<String> {
+pub(crate) fn identifier(d: &[u8]) -> Option<String> {
     let m = moov(d)?;
     child(d, m, b"meta")
         .and_then(|meta| read_id(d, meta))
@@ -138,7 +138,7 @@ fn marker_table(d: &[u8], trak: Atom) -> Option<(Atom, [u8; 4])> {
     None
 }
 
-fn sample_ok(d: &[u8], roots: &[Atom], table: Atom, key: [u8; 4]) -> Option<()> {
+fn sample_range(d: &[u8], table: Atom) -> Option<std::ops::Range<u64>> {
     let size = child(d, table, b"stsz")?.bytes(d);
     if u32_at(size, 8)? != 1 {
         return None;
@@ -148,19 +148,16 @@ fn sample_ok(d: &[u8], roots: &[Atom], table: Atom, key: [u8; 4]) -> Option<()> 
         n => n,
     };
     let start = if let Some(offsets) = child(d, table, b"stco") {
-        u32_at(offsets.bytes(d), 8)? as usize
+        u32_at(offsets.bytes(d), 8)? as u64
     } else {
-        usize::try_from(u64_at(child(d, table, b"co64")?.bytes(d), 8)?).ok()?
+        u64_at(child(d, table, b"co64")?.bytes(d), 8)?
     };
-    let end = start.checked_add(length as usize)?;
-    if !roots
-        .iter()
-        .any(|a| a.kind == *b"mdat" && a.body <= start && a.end >= end)
-    {
-        return None;
-    }
-    let value = find(&atoms(d, start, end)?, &key)?;
-    (value.bytes(d).len() == 1).then_some(())
+    Some(start..start.checked_add(length as u64)?)
+}
+
+pub(crate) fn sample_matches(sample: &[u8], key: [u8; 4]) -> Option<()> {
+    let value = find(&atoms(sample, 0, sample.len())?, &key)?;
+    (value.bytes(sample).len() == 1).then_some(())
 }
 
 fn start_ticks(d: &[u8], trak: Atom) -> Option<u64> {
@@ -188,11 +185,29 @@ fn start_ticks(d: &[u8], trak: Atom) -> Option<u64> {
 
 pub(super) fn timestamp_us(d: &[u8]) -> Option<u64> {
     let roots = atoms(d, 0, d.len())?;
-    let m = find(&roots, b"moov")?;
+    marker_time(d, |r, key| {
+        if !roots
+            .iter()
+            .any(|a| a.kind == *b"mdat" && a.body as u64 <= r.start && a.end as u64 >= r.end)
+        {
+            return None;
+        }
+        sample_matches(
+            d.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)?,
+            key,
+        )
+    })
+}
+
+pub(crate) fn marker_time(
+    d: &[u8],
+    mut check: impl FnMut(std::ops::Range<u64>, [u8; 4]) -> Option<()>,
+) -> Option<u64> {
+    let m = moov(d)?;
     let (scale, duration) = movie_clock(child(d, m, b"mvhd")?.bytes(d))?;
     for t in children(d, m)?.into_iter().filter(|a| a.kind == *b"trak") {
         if let Some((table, key)) = marker_table(d, t) {
-            sample_ok(d, &roots, table, key)?;
+            check(sample_range(d, table)?, key)?;
             let start = start_ticks(d, t)?;
             if start >= duration {
                 return None;
@@ -385,6 +400,31 @@ pub(super) fn write(d: &[u8], id: &str, time: Option<u64>) -> Option<Vec<u8>> {
         out[ftyp.body + 8..ftyp.body + 12].copy_from_slice(b"qt  ");
     }
 
+    out.extend(trailer(
+        &d[m.start..m.end],
+        id,
+        time,
+        out.len() as u64,
+        need_track,
+    )?);
+    Some(out)
+}
+
+/// Build only the new timed sample and movie index. All existing media
+/// addresses stay relative to the start of the movie, even when embedded.
+pub(crate) fn trailer(
+    d: &[u8],
+    id: &str,
+    time: Option<u64>,
+    prefix: u64,
+    need_track: bool,
+) -> Option<Vec<u8>> {
+    let fields = children(d, moov(d)?)?;
+    if find(&fields, b"mvex").is_some() {
+        return None;
+    }
+    let need_id = identifier(d).is_none();
+    let mut out = Vec::new();
     let header = find(&fields, b"mvhd")?;
     let mut mvhd = header.bytes(d).to_vec();
     let mut added = Vec::new();
@@ -392,7 +432,7 @@ pub(super) fn write(d: &[u8], id: &str, time: Option<u64>) -> Option<Vec<u8>> {
         if mvhd.len() < if mvhd.first() == Some(&1) { 112 } else { 100 } {
             return None;
         }
-        added = new_track(d, &fields, &mut mvhd, out.len() as u64 + 8, time)?;
+        added = new_track(d, &fields, &mut mvhd, prefix.checked_add(8)?, time)?;
         out.extend(atom(b"mdat", &atom(&1u32.to_be_bytes(), &[0xff])?)?);
     }
     let mut contents = atom(b"mvhd", &mvhd)?;

@@ -1,6 +1,6 @@
 [package]
 name = "easylink-motionphoto"
-version = "0.12.3"
+version = "0.12.6"
 edition = "2021"
 license = "Apache-2.0"
 description = "Inspect, extract, and package Motion Photos and paired Live Photos"

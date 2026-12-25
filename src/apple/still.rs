@@ -125,7 +125,7 @@ impl Order {
     }
 }
 
-fn item_offset(item: &[u8]) -> Option<usize> {
+pub(crate) fn item_offset(item: &[u8]) -> Option<usize> {
     let pos = Order::Be.offset(item)?.checked_add(4)?;
     (pos <= item.len()).then_some(pos)
 }
@@ -143,13 +143,17 @@ fn header(tiff: &[u8]) -> Option<(Order, usize)> {
     (top >= 8).then_some((endian, top))
 }
 
-pub(super) fn identifier(data: &[u8]) -> Option<String> {
+pub(crate) fn identifier(data: &[u8]) -> Option<String> {
     let tiff = if data.starts_with(b"\xff\xd8") {
         data.get(exif_jpeg(data)?)?.get(10..)?
     } else {
         let item = heic::exif(data)?;
         &item[item_offset(item)?..]
     };
+    tiff_id(tiff)
+}
+
+pub(crate) fn tiff_id(tiff: &[u8]) -> Option<String> {
     let (o, top) = header(tiff)?;
     let exif = o.offset(&o.field(tiff, top, EXIF)?[8..])?;
     let note = o.data(tiff, o.field(tiff, exif, NOTE)?, 7)?;
@@ -158,17 +162,71 @@ pub(super) fn identifier(data: &[u8]) -> Option<String> {
     super::content_id(id)
 }
 
-fn with_id(old: Option<&[u8]>, id: &str) -> Option<Vec<u8>> {
+// Apple HDR metadata (including signed rational headroom fields) lives
+// alongside the asset identifier. Make room for a sorted tag 17 and
+// relocate each external TIFF value relative to the original note header.
+fn apple_note(previous: Option<&[u8]>, id: &str) -> Option<Vec<u8>> {
+    let old = previous
+        .filter(|n| n.starts_with(APPLE))
+        .unwrap_or(b"Apple iOS\0\0\x01MM\0\0\0\0\0\0");
+    let order = Order::read(old.strip_prefix(APPLE)?)?;
+    let entries = order.directory(old, 14)?;
+    let end = entries.end + 4;
+    if old[entries.end..end] != [0; 4] {
+        return None;
+    }
+    let count = order.u16(&old[14..])?.checked_add(1)?;
+    let mut value = [0; 12];
+    value[..2].copy_from_slice(&order.short(ASSET));
+    value[2..4].copy_from_slice(&order.short(2));
+    value[4..8].copy_from_slice(&order.long(u32::try_from(id.len() + 1).ok()?));
+    value[8..].copy_from_slice(&order.long(u32::try_from(old.len() + 12).ok()?));
+    let mut out = old[..14].to_vec();
+    out.extend(order.short(count));
+    let mut inserted = false;
+    for entry in old[entries.clone()].as_chunks::<12>().0 {
+        let tag = order.u16(entry)?;
+        if tag == ASSET {
+            return None;
+        }
+        if !inserted && tag > ASSET {
+            out.extend(value);
+            inserted = true;
+        }
+        let width = match order.u16(&entry[2..])? {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 | 16 | 17 => 8,
+            _ => return None,
+        };
+        let size = order.offset(&entry[4..])?.checked_mul(width)?;
+        if size > 4 {
+            let offset = order.offset(&entry[8..])?;
+            if offset < end || offset.checked_add(size)? > old.len() {
+                return None;
+            }
+            out.extend_from_slice(&entry[..8]);
+            out.extend(order.long(u32::try_from(offset + 12).ok()?));
+        } else {
+            out.extend(entry);
+        }
+    }
+    if !inserted {
+        out.extend(value);
+    }
+    out.extend_from_slice(&old[entries.end..]);
+    out.extend(id.as_bytes());
+    out.push(0);
+    Some(out)
+}
+
+pub(crate) fn with_id(old: Option<&[u8]>, id: &str) -> Option<Vec<u8>> {
     let mut tiff = old.unwrap_or(b"MM\0*\0\0\0\x08\0\0\0\0\0\0").to_vec();
     let (o, top) = header(&tiff)?;
     let previous = o.field(&tiff, top, EXIF).and_then(|e| o.offset(&e[8..]));
-    // Apple MakerNote has a 14 byte header, a one-entry directory (18
-    // bytes), then the NUL-terminated content identifier at relative 32.
-    let mut note = APPLE.to_vec();
-    note.extend(b"MM");
-    Order::Be.upsert(&mut note, None, ASSET, 2, id.len() as u32 + 1, 32)?;
-    note.extend(id.as_bytes());
-    note.push(0);
+    let old_note = previous.and_then(|p| o.data(&tiff, o.field(&tiff, p, NOTE)?, 7));
+    let note = apple_note(old_note, id)?;
     if !tiff.len().is_multiple_of(2) {
         tiff.push(0);
     }
@@ -211,4 +269,36 @@ pub(super) fn write(still: &[u8], id: &str) -> Result<Vec<u8>, String> {
     buf.extend_from_slice(&still[r.end..]);
     jpeg::repair_mpf(still, &mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn new_asset_preserves_apple_inline_and_external_hdr_values() {
+        for (order, signature) in [(Order::Le, b"II"), (Order::Be, b"MM")] {
+            let mut note = APPLE.to_vec();
+            note.extend(signature);
+            note.extend(order.short(2));
+            // Camera version (inline LONG) and an out-of-line SRATIONAL.
+            for (tag, typ, value) in [(1, 4, 15), (33, 10, 44)] {
+                note.extend(order.short(tag));
+                note.extend(order.short(typ));
+                note.extend(order.long(1));
+                note.extend(order.long(value));
+            }
+            note.extend([0; 4]);
+            let value = [order.long(324), order.long(100)].concat();
+            note.extend(&value);
+            let result = apple_note(Some(&note), "A1234").unwrap();
+            let field = |tag| order.field(&result, 14, tag).unwrap();
+            assert_eq!(order.offset(&field(1)[8..]), Some(15));
+            assert_eq!(
+                order.data(&result, field(17), 2),
+                Some(b"A1234\0".as_slice())
+            );
+            assert_eq!(order.offset(&field(33)[8..]), Some(56));
+            assert_eq!(&result[56..64], value);
+        }
+    }
 }

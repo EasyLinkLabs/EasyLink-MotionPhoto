@@ -2,8 +2,8 @@
 //! Pair JPEG/HEIC stills with QuickTime media using Apple content identifiers.
 //! No image, audio or video samples are decoded or transcoded.
 
-mod movie;
-mod still;
+pub(crate) mod movie;
+pub(crate) mod still;
 
 use uuid::Uuid;
 
@@ -29,11 +29,7 @@ pub fn pair(
     }
     let photo_id = still::identifier(still);
     let movie_id = movie::identifier(video);
-    let id = match (photo_id.as_ref(), movie_id.as_ref()) {
-        (Some(a), Some(b)) if a != b => return Err("Conflicting Apple content identifiers".into()),
-        (Some(value), _) | (_, Some(value)) => value.clone(),
-        _ => Uuid::new_v4().to_string().to_ascii_uppercase(),
-    };
+    let id = choose_id(photo_id.as_ref(), movie_id.as_ref())?;
     let mov = movie::write(video, &id, timestamp_us)
         .ok_or("Invalid or unsupported movie or timed metadata layout")?;
     let photo = if photo_id.is_some() {
@@ -62,4 +58,15 @@ pub fn identifier(data: &[u8]) -> Option<String> {
 /// Get the presentation time of the still-image marker in microseconds.
 pub fn timestamp_us(video: &[u8]) -> Option<u64> {
     movie::timestamp_us(video)
+}
+
+pub(crate) fn choose_id(
+    photo_id: Option<&String>,
+    movie_id: Option<&String>,
+) -> Result<String, String> {
+    Ok(match (photo_id, movie_id) {
+        (Some(a), Some(b)) if a != b => return Err("Conflicting Apple content identifiers".into()),
+        (Some(value), _) | (_, Some(value)) => value.clone(),
+        _ => Uuid::new_v4().to_string().to_ascii_uppercase(),
+    })
 }

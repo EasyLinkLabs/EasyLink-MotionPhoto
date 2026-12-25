@@ -17,9 +17,9 @@ const EMPTY: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="h
 pub(crate) struct Hints {
     pub disabled: bool,
     pub declared: bool,
-    pub length: Option<usize>,
+    pub length: Option<u64>,
     pub time: Option<u64>,
-    pub gain: Option<usize>,
+    pub gain: Option<u64>,
     pub profile: Option<Profile>,
     pub added_uuid: bool,
 }
@@ -49,6 +49,10 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
     else {
         return result;
     };
+    // RDF properties can be distributed over multiple descriptions. Keep
+    // the OPlus hints independent of the order of properties and prefixes.
+    let mut oplus_time = None;
+    let mut oplus_length = None;
     let mut legacy = false;
     let mut legacy_time = None;
     let mut legacy_offset = None;
@@ -70,16 +74,16 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
             if let Some(s) = camera("MicroVideoOffset") {
                 legacy_offset = s.parse().ok();
             }
+            let primary = property(n, OPLUS, "MotionPhotoPrimaryPresentationTimestampUs");
+            let length = property(n, OPLUS, "VideoLength");
             if property(n, OPLUS, "OLivePhotoVersion").is_some()
                 || property(n, OPLUS, "MotionPhotoOwner").is_some()
+                || primary.is_some()
+                || length.is_some()
             {
                 result.profile = Some(Profile::Oplus);
-                result.time = result.time.or_else(|| {
-                    property(n, OPLUS, "MotionPhotoPrimaryPresentationTimestampUs")?
-                        .parse()
-                        .ok()
-                });
-                result.length = property(n, OPLUS, "VideoLength").and_then(|s| s.parse().ok());
+                oplus_time = oplus_time.or_else(|| primary?.parse().ok());
+                oplus_length = oplus_length.or_else(|| length?.parse().ok());
             }
             if property(n, VIVO, "VMotionPhotoVersion").is_some() {
                 result.profile = Some(Profile::Vivo);
@@ -93,6 +97,11 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
                 _ => {}
             }
         }
+    }
+    if result.profile == Some(Profile::Oplus) {
+        result.time = result.time.or(oplus_time);
+        result.length = result.length.filter(|&len| len > 0).or(oplus_length);
+        result.declared = true;
     }
     if legacy {
         if result.profile.is_none() {
@@ -109,7 +118,7 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
 
 pub(crate) struct Metadata {
     pub profile: Profile,
-    pub video_len: usize,
+    pub video_len: u64,
     pub video_mime: &'static str,
     pub padding: usize,
     pub timestamp: Option<u64>,
@@ -139,7 +148,7 @@ fn motion(ns: Option<&str>, key: &str) -> bool {
     )
 }
 
-fn describe(mime: &str, gain: Option<usize>, meta: Option<&Metadata>) -> String {
+fn describe(mime: &str, gain: Option<u64>, meta: Option<&Metadata>) -> String {
     if meta.is_none() && gain.is_none() {
         return String::new();
     }
@@ -169,7 +178,7 @@ fn describe(mime: &str, gain: Option<usize>, meta: Option<&Metadata>) -> String 
         }
     }
     s.push_str("><Container:Directory><rdf:Seq>");
-    let item = |semantic: &str, mime: &str, size: usize, pad: usize| {
+    let item = |semantic: &str, mime: &str, size: u64, pad: usize| {
         format!(
             r#"<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="{semantic}" Item:Mime="{mime}" Item:Length="{size}" Item:Padding="{pad}"/></rdf:li>"#
         )
@@ -190,7 +199,7 @@ fn describe(mime: &str, gain: Option<usize>, meta: Option<&Metadata>) -> String 
 pub(crate) fn rewrite(
     old: Option<&[u8]>,
     mime: &str,
-    gain: Option<usize>,
+    gain: Option<u64>,
     meta: Option<&Metadata>,
 ) -> Result<String, String> {
     let original = match old {

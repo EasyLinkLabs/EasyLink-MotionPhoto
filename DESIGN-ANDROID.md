@@ -37,6 +37,24 @@ Using a basename ending in `MP` helps Android gallery discovery.
 
 ## File model
 
+* The `stream` API uses 64-bit positions and a 128 KiB media-copy buffer.
+  JPEG entropy is scanned incrementally. HEIF item tables and QuickTime
+  indexes are read separately, skipping media payloads by box size.
+  Extended-size HEIF `mpvd` boxes use 16 bytes of padding. If the
+  appended metadata exceeds the location field width, the writer widens
+  HEIF item bases and preserves all image locations.
+* Individual metadata reads are limited to 32 MiB and XML parsing to
+  4 MiB. JPEG APP1 segments have their own 16-bit size field. The box
+  parser limits sibling counts to 65,536. Declared movie positions are
+  checked directly. If those are unavailable or invalid, JPEG recovery
+  searches up to 16 MiB of camera padding for candidate movie headers.
+  The streaming API imposes no fixed total file-size cutoff.
+* Writes use independent destinations. Exact reads detect short input
+  and a final size and modification-time check catches common changes
+  during a copy. The caller must keep the files stable. No memory mapping,
+  exclusive input lock or snapshot is used. Treat errors as invalidating
+  every output of a call.
+
 * JPEG scanning skips length-prefixed marker bodies, embedded thumbnails
   and stuffed entropy bytes. Consecutive JPEG images, including a gain map,
   stay with the primary image. The writer updates the primary MPF size
@@ -55,7 +73,7 @@ Using a basename ending in `MP` helps Android gallery discovery.
   into media payloads. Empty sample tables in a nonfragmented movie are
   rejected. The parser checks container structure without decoding frames.
   A plausible header alone cannot establish a playable image/movie pair.
-* The API borrows input bytes. `Motion.video` selects the movie without
+* The original slice API borrows input bytes. `Motion.video` selects the movie without
   the surrounding compatibility records. `extract_still` also clears the
   active motion declarations. Camera debug padding and vendor footers are
   omitted from the clean still. Keep the original to retain every byte.
@@ -70,6 +88,13 @@ Using a basename ending in `MP` helps Android gallery discovery.
 | vivo | VCamera XMP and a sharing UUID when one is absent |
 | oppo, oneplus | Shared OPlus owner, version, length and timestamp properties |
 | huawei, honor | Experimental LIVE_ back-reference, millisecond marker and end record |
+
+OPlus properties may be split between RDF descriptions. A valid camera
+timestamp takes precedence, with the OPlus primary timestamp as fallback.
+Huawei v3 auxiliary lengths include their own four-byte field. The reader
+also handles the earlier EasyLink short record count, fixed-width fields
+padded with spaces or NULs, and a compact time plus LIVE_ trailer. The
+Huawei and OPlus variants without camera samples have synthetic coverage.
 
 All targets retain the source video encoding, tracks and sample bytes.
 A supplied vivo UUID stays in the movie. When the writer appends its own
@@ -97,5 +122,7 @@ can become invalid after any metadata edit. Unsupported XML layouts, unknown
 directory resources, oversized APP1 data and complex HEIF metadata extents
 may fail conversion. An inferred camera footer cannot reproduce proprietary
 capture telemetry. Movie-level checks cannot guarantee valid codecs, sync
-or frame-level integrity. Operations hold complete resources in memory,
-so callers should enforce a size limit appropriate for their platform.
+or frame-level integrity. Samsung SEF references and lengths must fit their 32-bit fields.
+An open-ended movie box cannot safely be followed by a vivo UUID or
+Samsung footer without altering movie bytes. Use `stream` for large media.
+The original byte-slice operations still create complete output buffers.

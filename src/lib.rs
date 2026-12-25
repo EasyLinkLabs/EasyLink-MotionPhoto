@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! In-memory Motion Photo inspection, extraction and assembly.
+//! File-backed and in-memory Motion Photo inspection, extraction and assembly.
 //!
-//! All operations borrow their input resources and return new data or ranges.
+//! Use [stream] to process large files with bounded working memory.
 //! Media streams are kept compressed. Inspection checks container structure,
 //! not the decodability of each video frame.
 pub mod apple;
 mod heic;
 mod iso;
 mod jpeg;
+pub mod stream;
 mod vendors;
 mod xmp;
 
@@ -89,7 +90,7 @@ pub fn has_gain_map(data: &[u8]) -> bool {
         return image.gain.is_some()
             || xmp::hints(image.xmp(data))
                 .gain
-                .is_some_and(|len| len > 0 && image.end - image.primary == len);
+                .is_some_and(|len| len > 0 && (image.end - image.primary) as u64 == len);
     }
     if heic::mime(data).is_none() {
         return false;
@@ -133,16 +134,19 @@ pub fn inspect(data: &[u8]) -> Option<Motion> {
     if hints.disabled {
         return None;
     }
-    let live = vendors::live_info(data);
+    let live = vendors::live_tail(data, data.len() as u64);
     let mut candidates = Vec::new();
     if let Some(start) = start {
         candidates.push(start);
     } else {
-        if let Some(p) = hints.length.and_then(|n| data.len().checked_sub(n)) {
+        if let Some(p) = hints
+            .length
+            .and_then(|n| data.len().checked_sub(usize::try_from(n).ok()?))
+        {
             candidates.push(p);
         }
-        if let Some((p, _)) = live {
-            candidates.push(p);
+        if let Some(v) = live {
+            candidates.push(v.start as usize);
         }
         candidates.push(end);
         // Pixel debug records and SEF fields can sit between EOI and the
@@ -163,7 +167,10 @@ pub fn inspect(data: &[u8]) -> Option<Motion> {
         if p < end {
             continue;
         }
-        let bytes = data.get(p..)?;
+        let limit = live
+            .filter(|v| v.start == p as u64)
+            .map_or(data.len(), |v| v.end as usize);
+        let bytes = data.get(p..limit)?;
         let Some(length) = iso::movie(bytes) else {
             continue;
         };
@@ -172,13 +179,13 @@ pub fn inspect(data: &[u8]) -> Option<Motion> {
         let mut size = length;
         if data[end..p].ends_with(b"MotionPhoto_Data") || bytes[length..].ends_with(b"SEFT") {
             profile = Profile::Samsung;
-        } else if let Some((offset, ms)) = live {
-            if offset != p {
+        } else if let Some(v) = live {
+            if v.start != p as u64 {
                 continue;
             }
             profile = Profile::Huawei;
             if !hints.declared {
-                time = ms;
+                time = v.time;
             }
         } else if let Some(footer) = vendors::vivo_footer(&bytes[..length]) {
             if !hints.declared && hints.profile.is_none() {
@@ -216,9 +223,10 @@ fn edit(still: &[u8], metadata: Option<&xmp::Metadata>) -> Result<Vec<u8>, Strin
         if packet.is_none() && metadata.is_none() {
             return Ok(still[..image.end].to_vec());
         }
-        let extra = image.end - image.primary;
+        let extra = (image.end - image.primary) as u64;
         let gain = image
             .gain
+            .map(|n| n as u64)
             .or_else(|| xmp::hints(packet).gain.filter(|n| *n > 0 && *n == extra));
         let xml = xmp::rewrite(packet, "image/jpeg", gain, metadata)?;
         image.write(still, &xml)
@@ -270,13 +278,13 @@ pub fn pack(
     };
     let mut suffix = match profile {
         Profile::Vivo if vendors::vivo_footer(video).is_none() => vendors::vivo()?,
-        Profile::Samsung => vendors::samsung(heif.then_some(0), video.len())?,
-        Profile::Huawei => vendors::huawei(video.len(), timestamp_us),
+        Profile::Samsung => vendors::samsung(heif.then_some(0), video.len() as u64)?,
+        Profile::Huawei => vendors::huawei(video.len() as u64, timestamp_us),
         _ => Vec::new(),
     };
     let metadata = xmp::Metadata {
         profile,
-        video_len: video.len() + suffix.len(),
+        video_len: (video.len() + suffix.len()) as u64,
         video_mime: mime,
         padding: if heif { 8 } else { prefix.len() },
         timestamp: timestamp_us,
@@ -289,7 +297,7 @@ pub fn pack(
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(b"mpvd");
         if profile == Profile::Samsung {
-            suffix = vendors::samsung(Some(out.len()), video.len())?;
+            suffix = vendors::samsung(Some(out.len() as u64), video.len() as u64)?;
         }
     }
     out.extend_from_slice(prefix);

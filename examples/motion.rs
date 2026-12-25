@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Standalone command-line example. Outputs are opened exclusively.
-use easylink_motionphoto::{
-    apple, extract_still, has_gain_map, inspect, pack, still_extension, video_mime,
-};
+//! Streaming command-line example. Outputs are opened exclusively.
+use easylink_motionphoto::stream::{self, Info};
 use std::{
     env,
     fs::{self, File},
-    io::{self, Write},
     path::Path,
     process::ExitCode,
 };
@@ -18,9 +15,11 @@ const USAGE: &str = "Usage:
   motion convert TARGET INPUT NEW_DIRECTORY
 Targets: google, xiaomi, samsung, vivo, oppo, oneplus, huawei, honor, apple";
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn write_new(path: &Path, operation: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let mut file = File::options().write(true).create_new(true).open(path)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = operation(&mut file).and_then(|()| Ok(file.sync_all()?));
     if result.is_err() {
         drop(file);
         let _ = fs::remove_file(path);
@@ -28,82 +27,114 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+fn directory(path: &Path, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+    fs::create_dir(path)?;
+    let result = operation();
+    if result.is_err() {
+        let _ = fs::remove_dir(path);
+    }
+    result
+}
+
 fn write_pair(
     dir: &Path,
-    still: &[u8],
-    video: &[u8],
-    mov: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let image_file = dir.join(format!(
-        "Photo.{}",
-        still_extension(still).ok_or("Unknown still type")?
-    ));
-    let video_file = dir.join(if mov || video_mime(video) == Some("video/quicktime") {
+    info: &Info,
+    apple: bool,
+    operation: impl FnOnce(&mut File, &mut File) -> Result<()>,
+) -> Result<()> {
+    let ext = info.still_extension.ok_or("Unknown still type")?;
+    let image_file = dir.join(format!("Photo.{ext}"));
+    let video_file = dir.join(if apple || info.video_mime == Some("video/quicktime") {
         "Photo.mov"
     } else {
         "Photo.mp4"
     });
-    fs::create_dir(dir)?;
-    write_new(&image_file, still)?;
-    if let Err(err) = write_new(&video_file, video) {
-        let _ = fs::remove_file(image_file);
-        return Err(err.into());
-    }
-    Ok(())
+    directory(dir, || {
+        let mut completed_video = false;
+        let result = write_new(&image_file, |photo| {
+            write_new(&video_file, |movie| operation(photo, movie))?;
+            completed_video = true;
+            Ok(())
+        });
+        if completed_video && result.is_err() {
+            let _ = fs::remove_file(video_file);
+        }
+        result
+    })
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, input] if cmd == "inspect" => {
-            let d = fs::read(input)?;
-            if let Some(m) = inspect(&d) {
-                println!(
-                    "{}",
-                    serde_json::json!({"profile":m.format,"still":still_extension(&d),"gain_map":has_gain_map(&d),"still_end":m.still_end,"video_mime":video_mime(&d[m.video.clone()]),"video_start":m.video.start,"video_end":m.video.end,"timestamp_us":m.timestamp_us})
-                );
-            } else {
-                println!(
-                    "{}",
-                    serde_json::json!({"profile":null,"still":still_extension(&d),"gain_map":has_gain_map(&d),"apple_identifier":apple::identifier(&d)})
-                );
-            }
+            let info = stream::inspect(&mut File::open(input)?)?;
+            let m = info.motion.as_ref();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "profile":m.map(|m|&m.format),
+                    "still":info.still_extension,
+                    "gain_map":info.gain_map,
+                    "still_end":m.map(|m|m.still_end),
+                    "video_mime":info.video_mime,
+                    "video_start":m.map(|m|m.video.start),
+                    "video_end":m.map(|m|m.video.end),
+                    "timestamp_us":info.timestamp_us,
+                    "apple_identifier":info.identifier,
+                })
+            );
         }
         [cmd, target, still, video, output, ts @ ..] if cmd == "pack" && ts.len() <= 1 => {
-            let image = fs::read(still)?;
-            let clip = fs::read(video)?;
-            let time = ts
-                .first()
-                .map(|n| n.parse())
-                .transpose()?
-                .or_else(|| apple::timestamp_us(&clip));
-            if target == "apple" {
-                let (photo, movie) = apple::pair(&image, &clip, time)?;
-                write_pair(Path::new(output), &photo, &movie, true)?;
+            let mut image = File::open(still)?;
+            let mut clip = File::open(video)?;
+            let time = ts.first().map(|n| n.parse()).transpose()?;
+            let output = Path::new(output);
+            if target.eq_ignore_ascii_case("apple") {
+                let info = stream::inspect(&mut image)?;
+                write_pair(output, &info, true, |photo, movie| {
+                    Ok(stream::pair(
+                        &mut image,
+                        Some(&mut clip),
+                        time,
+                        photo,
+                        movie,
+                    )?)
+                })?;
             } else {
-                let result = pack(&image, &clip, time, target)?;
-                write_new(Path::new(output), &result)?;
+                write_new(output, |out| {
+                    Ok(stream::pack(
+                        &mut image,
+                        Some(&mut clip),
+                        time,
+                        target,
+                        out,
+                    )?)
+                })?;
             }
         }
         [cmd, params @ ..]
             if (cmd == "extract" && params.len() == 2)
                 || (cmd == "convert" && params.len() == 3) =>
         {
-            let d = fs::read(&params[params.len() - 2])?;
+            let mut input = File::open(&params[params.len() - 2])?;
             let dir = Path::new(&params[params.len() - 1]);
-            let m = inspect(&d).ok_or("No embedded movie found")?;
-            let image = extract_still(&d, &m)?;
-            let clip = &d[m.video];
+            let info = stream::inspect(&mut input)?;
+            info.motion.as_ref().ok_or("No embedded movie found")?;
             if cmd == "extract" {
-                write_pair(dir, &image, clip, false)?;
-            } else if params[0] == "apple" {
-                let (still, video) = apple::pair(&image, clip, m.timestamp_us)?;
-                write_pair(dir, &still, &video, true)?;
+                write_pair(dir, &info, false, |photo, movie| {
+                    Ok(stream::extract(&mut input, photo, movie)?)
+                })?;
+            } else if params[0].eq_ignore_ascii_case("apple") {
+                write_pair(dir, &info, true, |photo, movie| {
+                    Ok(stream::pair(&mut input, None, None, photo, movie)?)
+                })?;
             } else {
-                let result = pack(&image, clip, m.timestamp_us, &params[0])?;
-                let ext = still_extension(&result).ok_or("Unknown output type")?;
-                fs::create_dir(dir)?;
-                write_new(&dir.join(format!("PhotoMP.{ext}")), &result)?;
+                let ext = info.still_extension.ok_or("Unknown still type")?;
+                directory(dir, || {
+                    write_new(&dir.join(format!("PhotoMP.{ext}")), |out| {
+                        Ok(stream::pack(&mut input, None, None, &params[0], out)?)
+                    })
+                })?;
             }
         }
         _ => return Err(USAGE.into()),

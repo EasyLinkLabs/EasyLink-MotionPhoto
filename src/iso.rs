@@ -61,7 +61,12 @@ pub(crate) fn atom(tag: &[u8; 4], data: &[u8]) -> Option<Vec<u8>> {
 
 /// A well-formed ftyp + moov can survive a truncated capture. If a track
 /// supplies chunk offsets, every one must point into a local mdat payload.
-fn sample_table(d: &[u8], minf: Atom, media: &[Atom], fragmented: bool) -> Option<()> {
+fn sample_table(
+    d: &[u8],
+    minf: Atom,
+    media: &[std::ops::Range<u64>],
+    fragmented: bool,
+) -> Option<()> {
     let stbl = atoms(d, minf.body, minf.end)?
         .into_iter()
         .find(|a| a.kind == *b"stbl")?;
@@ -89,12 +94,12 @@ fn sample_table(d: &[u8], minf: Atom, media: &[Atom], fragmented: bool) -> Optio
         let entries = b.get(8..8usize.checked_add(count.checked_mul(width)?)?)?;
         for entry in entries.chunks_exact(width) {
             let offset = if width == 4 {
-                u32::from_be_bytes(entry.try_into().ok()?) as usize
+                u32::from_be_bytes(entry.try_into().ok()?) as u64
             } else {
-                usize::try_from(u64::from_be_bytes(entry.try_into().ok()?)).ok()?
+                u64::from_be_bytes(entry.try_into().ok()?)
             };
             let block = media.get(media.partition_point(|m| m.end <= offset))?;
-            if offset < block.body {
+            if offset < block.start {
                 return None;
             }
         }
@@ -102,7 +107,12 @@ fn sample_table(d: &[u8], minf: Atom, media: &[Atom], fragmented: bool) -> Optio
     Some(())
 }
 
-fn video_track(d: &[u8], moov: Atom, media: &[Atom], fragmented: bool) -> Option<bool> {
+pub(crate) fn video_track(
+    d: &[u8],
+    moov: Atom,
+    media: &[std::ops::Range<u64>],
+    fragmented: bool,
+) -> Option<bool> {
     let mut found = false;
     for trak in atoms(d, moov.body, moov.end)?
         .iter()
@@ -155,7 +165,7 @@ pub(crate) fn movie(d: &[u8]) -> Option<usize> {
         match &a.kind {
             b"moov" if moov.is_none() => moov = Some(a),
             b"moof" => fragmented = true,
-            b"mdat" if a.body < a.end => media.push(a),
+            b"mdat" if a.body < a.end => media.push(a.body as u64..a.end as u64),
             b"sefd" => break,
             b"moov" | b"ftyp" | b"mpvd" => return None,
             _ if !a.kind.iter().all(|c| c.is_ascii_graphic() || *c == b' ') => return None,

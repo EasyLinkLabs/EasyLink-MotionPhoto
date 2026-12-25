@@ -4,8 +4,8 @@
 use crate::iso::{atom, atoms, Atom};
 use std::ops::Range;
 
-const XMP: &[u8; 4] = b"mime";
-const EXIF: &[u8; 4] = b"Exif";
+pub(crate) const XMP: &[u8; 4] = b"mime";
+pub(crate) const EXIF: &[u8; 4] = b"Exif";
 const RDF: &[u8] = b"application/rdf+xml\0";
 
 fn get(d: &[u8], pos: &mut usize, width: usize) -> Option<usize> {
@@ -15,6 +15,22 @@ fn get(d: &[u8], pos: &mut usize, width: usize) -> Option<usize> {
     }
     *pos += width;
     Some(n)
+}
+
+fn wide(d: &[u8], pos: &mut usize, width: usize) -> Option<u64> {
+    let mut bytes = [0; 8];
+    bytes
+        .get_mut(8usize.checked_sub(width)?..)?
+        .copy_from_slice(d.get(*pos..pos.checked_add(width)?)?);
+    *pos += width;
+    Some(u64::from_be_bytes(bytes))
+}
+fn push_wide(out: &mut Vec<u8>, n: u64, width: usize) -> Option<()> {
+    if width > 8 || (width < 8 && n >> (width * 8) != 0) {
+        return None;
+    }
+    out.extend_from_slice(&n.to_be_bytes()[8 - width..]);
+    Some(())
 }
 
 fn push_number(out: &mut Vec<u8>, n: usize, width: usize) -> Option<()> {
@@ -51,10 +67,10 @@ pub(crate) fn mime(d: &[u8]) -> Option<&'static str> {
 struct Item {
     id: usize,
     entry: Range<usize>,
-    extent: Option<Range<usize>>,
+    extent: Option<Range<u64>>,
 }
 
-struct Table {
+pub(crate) struct Table {
     meta: Atom,
     info: Atom,
     info_count: usize,
@@ -73,6 +89,24 @@ impl Table {
     fn read(d: &[u8], kind: &[u8; 4]) -> Option<Self> {
         mime(d)?;
         let meta = indexed(d, b"meta")?;
+        Self::parse(d, meta, kind, 0, d.len() as u64)
+    }
+
+    pub(crate) fn from_meta(d: &[u8], kind: &[u8; 4], origin: u64, limit: u64) -> Option<Self> {
+        let meta = Atom::read(d, 0)?;
+        if meta.kind != *b"meta" || meta.end != d.len() {
+            return None;
+        }
+        Self::parse(d, meta, kind, origin, limit)
+    }
+
+    fn parse(
+        d: &[u8],
+        meta: Atom,
+        kind: &[u8; 4],
+        origin_in_file: u64,
+        file_end: u64,
+    ) -> Option<Self> {
         let children = atoms(d, meta.body + 4, meta.end)?;
         let find = |name: &[u8; 4]| children.iter().find(|a| a.kind == *name).copied();
         let info = find(b"iinf")?;
@@ -147,18 +181,21 @@ impl Table {
             max_id = max_id.max(item_id);
             let method = if v == 0 { 0 } else { get(b, &mut pos, 2)? & 15 };
             let reference = get(b, &mut pos, 2)?;
-            let origin = get(b, &mut pos, base)?;
+            let origin = wide(b, &mut pos, base)?;
             let n = get(b, &mut pos, 2)?;
             let mut extent = None;
             if n == 1 && method <= 1 && reference == 0 {
                 get(b, &mut pos, index)?;
-                let offset = origin.checked_add(get(b, &mut pos, offset)?)?;
-                let length = get(b, &mut pos, length)?;
+                let offset = origin.checked_add(wide(b, &mut pos, offset)?)?;
+                let length = wide(b, &mut pos, length)?;
                 let (begin, limit) = if method == 0 {
-                    (0, d.len())
+                    (0, file_end)
                 } else {
                     let idat = find(b"idat")?;
-                    (idat.body, idat.end)
+                    (
+                        origin_in_file + idat.body as u64,
+                        origin_in_file + idat.end as u64,
+                    )
                 };
                 let first = offset.checked_add(begin)?;
                 let end = first.checked_add(length)?;
@@ -197,6 +234,21 @@ impl Table {
     }
 
     fn range(&self) -> Option<Range<usize>> {
+        let span = self.extent()?;
+        Some(usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?)
+    }
+
+    pub(crate) fn private(&self, old: &Range<u64>) -> bool {
+        self.items
+            .iter()
+            .filter(|i| Some(i.id) != self.id)
+            .all(|i| {
+                i.extent
+                    .as_ref()
+                    .is_some_and(|r| r.end <= old.start || old.end <= r.start)
+            })
+    }
+    pub(crate) fn extent(&self) -> Option<Range<u64>> {
         self.items
             .iter()
             .find(|i| Some(i.id) == self.id)?
@@ -243,18 +295,13 @@ impl Table {
             return None;
         }
         let mut out = d.to_vec();
-        let id = self.id.unwrap_or(self.max_id.checked_add(1)?);
         // Blank obsolete XML only if it belongs exclusively to this item.
         // Never patch a foreign extent using an unchecked iloc pointer.
         if let Some(old) = self.range() {
             let in_mdat = top
                 .iter()
                 .any(|a| a.kind == *b"mdat" && a.body <= old.start && a.end >= old.end);
-            let private = self.items.iter().filter(|i| i.id != id).all(|i| {
-                i.extent
-                    .as_ref()
-                    .is_some_and(|r| r.end <= old.start || old.end <= r.start)
-            });
+            let private = self.private(&(old.start as u64..old.end as u64));
             if kind == XMP && in_mdat && private {
                 out[old.clone()].fill(b' ');
                 if payload.len() <= old.len() {
@@ -263,9 +310,40 @@ impl Table {
                 }
             }
         }
+        let meta = self.update(d, kind, payload, out.len() as u64 + 8)?;
+        out.extend(atom(b"mdat", payload)?);
+        if meta.len() == self.meta.end - self.meta.start {
+            out[self.meta.start..self.meta.end].copy_from_slice(&meta);
+        } else {
+            // Growing a table must not shift absolute offsets into existing mdat boxes.
+            out[self.meta.start + 4..self.meta.start + 8].copy_from_slice(b"free");
+            out[self.meta.body..self.meta.end].fill(0);
+            out.extend(meta);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn update(
+        &self,
+        d: &[u8],
+        kind: &[u8; 4],
+        payload: &[u8],
+        abs: u64,
+    ) -> Option<Vec<u8>> {
+        let id = self.id.unwrap_or(self.max_id.checked_add(1)?);
         let [offset, length, base, index] = self.sizes;
         let old = self.locations.bytes(d);
         let mut iloc = old.get(..6)?.to_vec();
+        // Appending metadata to a large still can exceed the iloc offset
+        // width. Widen each item's base with leading zeroes, leaving every
+        // existing extent address, length and construction method intact.
+        let use_base = offset < 8 && abs >> (offset * 8) != 0;
+        let new_base = if use_base && base < 8 && abs >> (base * 8) != 0 {
+            8
+        } else {
+            base
+        };
+        iloc[5] = (new_base as u8) << 4 | (iloc[5] & 15);
         push_number(
             &mut iloc,
             self.items.len() + usize::from(self.id.is_none()),
@@ -277,11 +355,10 @@ impl Table {
             entry.extend_from_slice(&[0, 0]);
         }
         entry.extend_from_slice(&[0, 0]);
-        let abs = out.len() + 8;
-        push_number(&mut entry, if offset == 0 { abs } else { 0 }, base)?;
+        push_wide(&mut entry, if use_base { abs } else { 0 }, new_base)?;
         entry.extend_from_slice(&[0, 1]);
         push_number(&mut entry, 0, index)?;
-        push_number(&mut entry, if offset == 0 { 0 } else { abs }, offset)?;
+        push_wide(&mut entry, if use_base { 0 } else { abs }, offset)?;
         push_number(&mut entry, payload.len(), length)?;
         let mut found = false;
         for item in &self.items {
@@ -292,7 +369,10 @@ impl Table {
                 found = true;
                 iloc.extend_from_slice(&entry);
             } else {
-                iloc.extend_from_slice(&old[item.entry.clone()]);
+                let origin = item.entry.start + self.id_width + if old[0] == 0 { 2 } else { 4 };
+                iloc.extend_from_slice(&old[item.entry.start..origin]);
+                iloc.extend_from_slice(&[0; 8][..new_base - base]);
+                iloc.extend_from_slice(&old[origin..item.entry.end]);
             }
         }
         if found != self.id.is_some() {
@@ -320,17 +400,7 @@ impl Table {
                 meta.extend(refs);
             }
         }
-        let meta = atom(b"meta", &meta)?;
-        out.extend(atom(b"mdat", payload)?);
-        if meta.len() == self.meta.end - self.meta.start {
-            out[self.meta.start..self.meta.end].copy_from_slice(&meta);
-        } else {
-            // Growing a table must not shift absolute offsets into existing mdat boxes.
-            out[self.meta.start + 4..self.meta.start + 8].copy_from_slice(b"free");
-            out[self.meta.body..self.meta.end].fill(0);
-            out.extend(meta);
-        }
-        Some(out)
+        atom(b"meta", &meta)
     }
 }
 

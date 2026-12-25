@@ -3,9 +3,9 @@
 use memchr::{memchr, memmem};
 use std::ops::Range;
 
-const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-const EXIF: &[u8] = b"Exif\0\0";
-const MPF: &[u8] = b"MPF\0";
+pub(crate) const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+pub(crate) const EXIF: &[u8] = b"Exif\0\0";
+pub(crate) const MPF: &[u8] = b"MPF\0";
 
 /// Read a complete JPEG, skipping marker payloads (which can themselves
 /// contain thumbnails), restart markers, and 0xff00 entropy escapes.
@@ -248,12 +248,29 @@ pub(crate) fn repair_mpf(original: &[u8], edited: &mut [u8]) -> Result<(), Strin
     let eoi = scan(edited, |_, _| {}).ok_or(error)?;
     let original_eoi = scan(original, |_, _| {}).ok_or(error)?;
     let tiff = &mut edited[base..new.end];
+    relocate_mpf(
+        tiff,
+        (old.start + 4 + MPF.len()) as u64,
+        original_eoi as u64,
+        base as u64,
+        eoi as u64,
+    )
+}
+
+pub(crate) fn relocate_mpf(
+    tiff: &mut [u8],
+    old_base: u64,
+    original_eoi: u64,
+    base: u64,
+    eoi: u64,
+) -> Result<(), String> {
+    let error = "Invalid MPF index in multi-picture JPEG";
     let field = IfdEntry::read(tiff, 0xb002).ok_or(error)?;
     let table = field.bytes(tiff).ok_or(error)?;
     if table.start < field.end || table.len() % 16 != 0 {
         return Err(error.into());
     }
-    let write = |data: &mut [u8], n: usize| -> Result<(), String> {
+    let write = |data: &mut [u8], n: u64| -> Result<(), String> {
         let n = u32::try_from(n).map_err(|_| error)?;
         data.copy_from_slice(&if field.little {
             n.to_le_bytes()
@@ -268,10 +285,36 @@ pub(crate) fn repair_mpf(original: &[u8], edited: &mut [u8]) -> Result<(), Strin
             continue;
         }
         let offset = long(item, 8, field.little).ok_or(error)?;
-        let target = offset.checked_add(old.start + 4 + MPF.len()).ok_or(error)?;
+        let target = (offset as u64).checked_add(old_base).ok_or(error)?;
         let after_primary = target.checked_sub(original_eoi).ok_or(error)?;
-        let new_target = (eoi - base).checked_add(after_primary).ok_or(error)?;
+        let new_target = eoi
+            .checked_sub(base)
+            .ok_or(error)?
+            .checked_add(after_primary)
+            .ok_or(error)?;
         write(&mut item[8..12], new_target)?;
     }
     Ok(())
+}
+
+pub(crate) fn embedded_xmp(tiff: &[u8]) -> Option<&[u8]> {
+    tiff.get(IfdEntry::read(tiff, 700)?.bytes(tiff)?)
+}
+pub(crate) fn retire_xmp(tiff: &mut [u8]) -> Result<bool, String> {
+    let Some(entry) = IfdEntry::read(tiff, 700) else {
+        return Ok(false);
+    };
+    let Some(field) = entry.bytes(tiff) else {
+        return Ok(false);
+    };
+    let data = &tiff[field.clone()];
+    if memmem::find(data, b"MotionPhoto").is_none() && memmem::find(data, b"MicroVideo").is_none() {
+        return Ok(false);
+    }
+    if !data.starts_with(b"<") || field.start < entry.end {
+        return Err("Unsafe Exif XMP layout".into());
+    }
+    tiff[field].fill(b' ');
+    entry.remove(tiff);
+    Ok(true)
 }
