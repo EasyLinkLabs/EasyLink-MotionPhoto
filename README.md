@@ -13,7 +13,7 @@ cargo run --locked --example motion -- pack google live/Photo.jpg live/Photo.mov
 
 Use new output paths. For a HEIC input, use `Photo.heic` in the last command. The example uses the `stream` API. Opened files are read with seeks and fixed-size copies, so the movie and still do not have to fit in memory. Byte-slice APIs remain available for in-memory use.
 
-- **Android** — JPEG, HEIC and AVIF containers. Output profiles include Google/Pixel, Xiaomi, Samsung and vivo. OPPO/OnePlus and Huawei/Honor share experimental profiles.
+- **Android** — JPEG, HEIC and AVIF containers. Output profiles include Google/Pixel, Xiaomi, Samsung and vivo. OPPO/OnePlus and Huawei remain experimental. Honor uses Google Motion Photo for JPEGs, with Huawei available for older galleries.
 - **Apple** — JPEG or HEIC plus a QuickTime movie. The two resources must share a content identifier. Missing identifiers can be created on explicit conversion. A conflicting pair is rejected.
 - **HDR** — preserves supported gain-map data and existing compressed media. Unsupported codecs, edits and vendor-specific metadata may not survive or play on the destination. Keep originals.
 

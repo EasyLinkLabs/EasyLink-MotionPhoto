@@ -9,10 +9,11 @@ pub(super) struct Clip {
     pub range: Range<u64>,
     pub mime: &'static str,
     pub vivo: bool,
+    vivo_record: bool,
     pub last: BoxHeader,
     first: BoxHeader,
     moov: BoxHeader,
-    index: Vec<u8>,
+    pub(super) index: Vec<u8>,
     media: Vec<Range<u64>>,
     fragmented: bool,
 }
@@ -69,10 +70,11 @@ impl Clip {
         if valid != Some(true) {
             return Ok(None);
         }
-        let vivo = last.kind == *b"uuid"
+        let vivo_record = last.kind == *b"uuid"
             && last.end - last.body >= (vendors::VIVO_ID.len() + vendors::VIVO_END.len()) as u64
             && read(input, last.body..last.body + vendors::VIVO_ID.len() as u64)?
-                == vendors::VIVO_ID
+                == vendors::VIVO_ID;
+        let vivo = vivo_record
             && read(input, last.end - vendors::VIVO_END.len() as u64..last.end)?
                 == vendors::VIVO_END;
         Ok(Some(Self {
@@ -83,6 +85,7 @@ impl Clip {
                 "video/mp4"
             },
             vivo,
+            vivo_record,
             first,
             last,
             moov,
@@ -248,7 +251,9 @@ pub(super) fn embedded(
             } else {
                 profile.label()
             };
+            let direct_targets = direct_targets(input, size, still, &clip, &hints, profile)?;
             let motion = Motion {
+                direct_targets,
                 video: clip.range.clone(),
                 still_end: offset,
                 timestamp_us,
@@ -284,4 +289,113 @@ pub(super) fn embedded(
             }
         }
     }
+}
+
+// Decide separately from recovery. A clip found by scanning for ftyp is
+// playable here even if the device gallery cannot follow the declared offsets.
+fn direct_targets(
+    input: &mut File,
+    size: u64,
+    still: &Still,
+    clip: &Clip,
+    h: &xmp::Hints,
+    profile: Profile,
+) -> Internal<&'static [&'static str]> {
+    let start = clip.range.start;
+    let span = size - start;
+    let heif = matches!(still, Still::Heif(_));
+    let legacy = h.legacy_offset == Some(span);
+    let standard = h.standard
+        && h.directory_length == Some(span)
+        && h.primary_padding.is_some()
+        && h.descriptions == 1;
+    // Never reuse an old dual-description export or a stale directory, even
+    // when one of the alternate pointers still happens to work.
+    if (h.standard && !standard)
+        || (h.directory_length.is_some() && h.directory_length != Some(span))
+        || (h.legacy_declared && !legacy)
+    {
+        return Ok(&[]);
+    }
+    let result: &'static [&'static str] = match profile {
+        Profile::Google if standard => {
+            if heif {
+                &["google"]
+            } else {
+                &["google", "honor"]
+            }
+        }
+        Profile::Oplus if standard && h.oplus_length == Some(span) => &["oppo", "oneplus"],
+        Profile::Huawei => {
+            // embedded() has already matched the LIVE_ pointer to this clip.
+            if heif {
+                &["huawei", "honor"]
+            } else {
+                &["huawei"]
+            }
+        }
+        Profile::Samsung if standard && valid_sef(input, size, &clip.range, heif)? => {
+            // Older exports assigned the SEF prefix to the primary JPEG even
+            // when it followed the gain map. Do not preserve those offsets.
+            if let Still::Jpeg(image) = still {
+                if image.gain.is_some() && (h.gain != image.gain || h.primary_padding != Some(0)) {
+                    return Ok(&[]);
+                }
+            }
+            &["samsung"]
+        }
+        // Native vivo can use only MicroVideo with a camera UUID. A shared
+        // UUID, stripped below the media boundary, is still part of the span.
+        Profile::Vivo if legacy && (clip.vivo || (h.added_uuid && clip.range.end < size)) => {
+            &["vivo"]
+        }
+        Profile::Legacy if legacy && clip.vivo && !h.standard => &["vivo"],
+        Profile::Legacy if legacy && (standard || !clip.vivo_record) => &["xiaomi"],
+        _ => &[],
+    };
+    Ok(result)
+}
+
+// Verify the actual SEF table entry, including HEIF's separate mpv2 pointer.
+// Camera files routinely contain additional entries; leave them intact.
+fn valid_sef(input: &mut File, size: u64, video: &Range<u64>, heif: bool) -> Internal<bool> {
+    let footer = read(input, size.saturating_sub(8)..size)?;
+    if footer.len() != 8 || !footer.ends_with(b"SEFT") {
+        return Ok(false);
+    }
+    let len = u32::from_le_bytes(footer[..4].try_into()?) as u64;
+    if !(12..=1024 * 1024).contains(&len) || len > size - 8 {
+        return Ok(false);
+    }
+    let end = size - 8 - len;
+    let table = read(input, end..size - 8)?;
+    let n = u32::from_le_bytes(table[8..12].try_into()?) as u64;
+    if !table.starts_with(b"SEFH") || len != 12 + n * 12 {
+        return Ok(false);
+    }
+    for record in table[12..].as_chunks::<12>().0 {
+        if record[..4] != [0, 0, 0x30, 0x0a] {
+            continue;
+        }
+        let back = u32::from_le_bytes(record[4..8].try_into()?) as u64;
+        let count = u32::from_le_bytes(record[8..12].try_into()?) as u64;
+        if back > end || count > back || count < 24 {
+            return Ok(false);
+        }
+        let pos = end - back;
+        if read(input, pos..pos + 24)? != vendors::SEF_PREFIX {
+            return Ok(false);
+        }
+        if !heif {
+            return Ok(pos + 24 == video.start && pos + count == video.end);
+        }
+        if count != 36 {
+            return Ok(false);
+        }
+        let ptr = read(input, pos + 24..pos + 36)?;
+        return Ok(ptr.starts_with(b"mpv2")
+            && u32::from_be_bytes(ptr[4..8].try_into()?) as u64 == video.start
+            && u32::from_be_bytes(ptr[8..12].try_into()?) as u64 == video.end - video.start);
+    }
+    Ok(false)
 }

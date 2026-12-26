@@ -73,6 +73,10 @@ fn run() -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "profile":m.map(|m|&m.format),
+                    "direct_targets":m.map(|m|m.direct_targets),
+                    "audio":info.audio.status,
+                    "audio_codec":info.audio.codec,
+                    "audio_rate":info.audio.sample_rate,
                     "still":info.still_extension,
                     "gain_map":info.gain_map,
                     "still_end":m.map(|m|m.still_end),

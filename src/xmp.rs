@@ -16,6 +16,13 @@ const EMPTY: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="h
 #[derive(Default)]
 pub(crate) struct Hints {
     pub disabled: bool,
+    pub standard: bool,
+    pub descriptions: usize,
+    pub legacy_declared: bool,
+    pub legacy_offset: Option<u64>,
+    pub oplus_length: Option<u64>,
+    pub primary_padding: Option<u64>,
+    pub directory_length: Option<u64>,
     pub declared: bool,
     pub length: Option<u64>,
     pub time: Option<u64>,
@@ -58,7 +65,10 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
     let mut legacy_offset = None;
     for n in doc.descendants().filter(Node::is_element) {
         if n.has_tag_name((RDF, "Description")) {
+            result.descriptions += 1;
             let camera = |key| property(n, CAMERA, key);
+            result.standard |=
+                camera("MotionPhoto") == Some("1") && camera("MotionPhotoVersion") == Some("1");
             result.added_uuid |= property(n, EASYLINK, "AddedSharingUUID") == Some("1");
             if let Some(v) = camera("MotionPhoto") {
                 result.disabled |= v != "1";
@@ -93,11 +103,19 @@ pub(crate) fn hints(data: Option<&[u8]>) -> Hints {
             let len = property(n, ITEM, "Length").and_then(|s| s.parse().ok());
             match semantic {
                 "MotionPhoto" => result.length = len,
+                "Primary" => {
+                    result.primary_padding =
+                        property(n, ITEM, "Padding").unwrap_or("0").parse().ok()
+                }
                 "GainMap" => result.gain = len,
                 _ => {}
             }
         }
     }
+    result.directory_length = result.length;
+    result.legacy_declared = legacy;
+    result.legacy_offset = legacy_offset.filter(|_| legacy);
+    result.oplus_length = oplus_length;
     if result.profile == Some(Profile::Oplus) {
         result.time = result.time.or(oplus_time);
         result.length = result.length.filter(|&len| len > 0).or(oplus_length);
@@ -181,20 +199,103 @@ fn describe(mime: &str, gain: Option<u64>, meta: Option<&Metadata>) -> String {
         }
     }
     s.push_str("><Container:Directory><rdf:Seq>");
-    let item = |semantic: &str, mime: &str, size: u64, pad: usize| {
-        format!(
-            r#"<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="{semantic}" Item:Mime="{mime}" Item:Length="{size}" Item:Padding="{pad}"/></rdf:li>"#
-        )
+    let mut item = |semantic: &str, mime: &str, size: u64, pad: usize| {
+        s.push_str(&format!(
+            r#"<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="{semantic}" Item:Mime="{mime}" Item:Length="{size}""#
+        ));
+        if pad > 0 {
+            s.push_str(&format!(r#" Item:Padding="{pad}""#));
+        }
+        s.push_str("/></rdf:li>");
     };
-    s.push_str(&item("Primary", mime, 0, padding));
+    // Padding is legal only immediately after the primary. On a Samsung
+    // HDR JPEG the SEF header follows the gain JPEG, so list its own bytes
+    // there instead. Both the gain map and movie remain independently
+    // addressable from the start of the image or from EOF.
+    item("Primary", mime, 0, if gain.is_some() { 0 } else { padding });
     if let Some(size) = gain {
-        s.push_str(&item("GainMap", "image/jpeg", size, 0));
+        item("GainMap", "image/jpeg", size, 0);
+        if padding > 0 {
+            item("SamsungSEF", "application/octet-stream", padding as u64, 0);
+        }
     }
     if let Some(m) = meta {
-        s.push_str(&item("MotionPhoto", m.video_mime, m.video_len, 0));
+        item("MotionPhoto", m.video_mime, m.video_len, 0);
     }
     s.push_str("</rdf:Seq></Container:Directory></rdf:Description>");
     s
+}
+
+/// Media3 checks each rdf:Description for the motion flag and can reject
+/// an otherwise valid packet with HDR or ExtendedXMP in a separate one.
+/// Coalesce properties of the primary subject, never other RDF resources.
+/// If the scopes or values conflict, retain the separate descriptions
+/// rather than silently rebinding private properties.
+fn coalesce(doc: &Document<'_>) -> Option<String> {
+    use std::collections::BTreeMap;
+    let xml = doc.input_text();
+    let root = doc.descendants().find(|n| n.has_tag_name((RDF, "RDF")))?;
+    let nodes = root.children().filter(|n| {
+        n.has_tag_name((RDF, "Description"))
+            && n.attribute((RDF, "about")).unwrap_or("").is_empty()
+            && !n.has_attribute((RDF, "ID"))
+            && !n.has_attribute((RDF, "nodeID"))
+    });
+    nodes.clone().nth(1)?;
+    let mut namespaces = BTreeMap::new();
+    let mut attributes = BTreeMap::new();
+    let mut merged = String::with_capacity(xml.len());
+    let mut body = String::new();
+    let mut prev = 0;
+    for n in nodes {
+        merged.push_str(&xml[prev..n.range().start]);
+        prev = n.range().end;
+        for ns in n.namespaces() {
+            if let Some(old) = namespaces.insert(ns.name(), ns.uri()) {
+                if old != ns.uri() {
+                    return None;
+                }
+            }
+        }
+        for a in n.attributes() {
+            let key = (a.namespace(), a.name());
+            if let Some((old, _)) = attributes.insert(key, (a.value(), &xml[a.range()])) {
+                if old != a.value() {
+                    return None;
+                }
+            }
+        }
+        // Preserve raw XML, including nested elements and escape sequences.
+        if let Some(child) = n.first_child() {
+            let end = n.range().start + xml[n.range()].rfind("</")?;
+            body.push_str(xml[child.range().start..end].trim());
+        }
+    }
+    merged.push_str("<rdf:Description");
+    for (prefix, uri) in namespaces {
+        if root.lookup_namespace_uri(prefix) == Some(uri) {
+            continue;
+        }
+        merged.push_str(" xmlns");
+        if let Some(p) = prefix {
+            merged.push(':');
+            merged.push_str(p);
+        }
+        let escaped = uri
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;");
+        merged.push_str(&format!(r#"="{escaped}""#));
+    }
+    for (_, raw) in attributes.values() {
+        merged.push(' ');
+        merged.push_str(raw);
+    }
+    merged.push('>');
+    merged.push_str(&body);
+    merged.push_str("</rdf:Description>");
+    merged.push_str(&xml[prev..]);
+    Some(merged)
 }
 
 /// Operate on XML token ranges so unrecognized fields, prefixes, private
@@ -238,6 +339,11 @@ pub(crate) fn rewrite(
                 if let Some(key) = property(child, ITEM, "Semantic") {
                     match key {
                         "Primary" | "MotionPhoto" => {}
+                        "SamsungSEF"
+                            if property(child, ITEM, "Mime")
+                                == Some("application/octet-stream")
+                                && property(child, ITEM, "Length").and_then(|s| s.parse().ok())
+                                    == Some(crate::vendors::SEF_PREFIX.len()) => {}
                         "GainMap" if gain.is_some() => {}
                         "GainMap" => {
                             return Err("XMP declares a gain map with no verified image".into())
@@ -290,6 +396,12 @@ pub(crate) fn rewrite(
     } else {
         xml.push_str(&original[boundary..]);
     }
-    Document::parse(&xml).map_err(|_| "Failed to serialize XMP")?;
+    let doc = Document::parse(&xml).map_err(|_| "Failed to serialize XMP")?;
+    if meta.is_some() || gain.is_some() {
+        if let Some(merged) = coalesce(&doc) {
+            Document::parse(&merged).map_err(|_| "Failed to merge XMP")?;
+            return Ok(merged);
+        }
+    }
     Ok(xml)
 }

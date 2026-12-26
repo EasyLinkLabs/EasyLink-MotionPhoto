@@ -87,7 +87,8 @@ Using a basename ending in `MP` helps Android gallery discovery.
 | samsung | Samsung Extended Format directory and motion version record, with an HEIF reference in `sefd` or a JPEG data prefix |
 | vivo | VCamera XMP and a sharing UUID when one is absent |
 | oppo, oneplus | Shared OPlus owner, version, length and timestamp properties |
-| huawei, honor | Experimental LIVE_ back-reference, millisecond marker and end record |
+| honor | Google Motion Photo for JPEG, LIVE_ fallback for HEIF. Huawei remains selectable for older phones. |
+| huawei | Experimental LIVE_ back-reference, millisecond marker and end record |
 
 OPlus properties may be split between RDF descriptions. A valid camera
 timestamp takes precedence, with the OPlus primary timestamp as fallback.
@@ -97,6 +98,18 @@ padded with spaces or NULs, and a compact time plus LIVE_ trailer. The
 Huawei and OPlus variants without camera samples have synthetic coverage.
 
 All targets retain the source video encoding, tracks and sample bytes.
+The streaming inspector reports verified direct-copy targets independently
+of the detected profile. In particular, a native vivo UUID plus a valid
+MicroVideo offset can identify a vivo original even when the camera tag
+is shared with Xiaomi. Recovery by scanning for a video is insufficient
+for direct copy. A JPEG gain map precedes the 24-byte Samsung SEF header,
+so the header has its own directory item in that layout. Compatible RDF
+descriptions are combined without removing private data.
+
+Audio compatibility is advisory. The movie index is checked for AAC at
+44.1, 48 or 96 kHz. Unknown audio stays unknown, and conversions preserve
+the original compressed media even if the audio is nonstandard.
+
 A supplied vivo UUID stays in the movie. When the writer appends its own
 sharing UUID, it records that decision in an EasyLink XMP property so the
 extractor can distinguish it from an original sidecar record.

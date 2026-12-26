@@ -13,7 +13,7 @@ cargo run --locked --example motion -- pack google live/Photo.jpg live/Photo.mov
 
 以上命令依次查看信息、拆分照片和视频、转换为 Apple 配对文件、重新生成 Android 实况。输出请指定新路径。HEIC 输入对应的配对照片名为 `Photo.heic`。示例使用 `stream` 接口，按需定位并分块复制媒体，无需把整张照片或完整视频读入内存。原有的字节切片接口继续保留。
 
-- **Android** 支持 JPEG、HEIC 和 AVIF 容器。提供 Google/Pixel、小米、三星和 vivo 导出选项。OPPO 与一加、华为与荣耀分别共用实验性封装。
+- **Android** 支持 JPEG、HEIC 和 AVIF 容器。提供 Google/Pixel、小米、三星和 vivo 导出选项。OPPO、一加和华为提供实验性封装。荣耀的 JPEG 使用 Google 格式，旧机型可尝试华为格式。
 - **Apple** 使用 JPEG 或 HEIC 搭配 MOV。显式转换时可补齐配对标识，已有标识互相冲突时会拒绝配对。
 - **HDR** 保留已支持的增益图与原始压缩媒体，不做视频转码。转换可能影响厂商私有元数据，请保留原件。
 

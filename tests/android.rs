@@ -51,7 +51,7 @@ fn round_trip_all_envelopes_and_still_types() {
         ("oppo", "oplus"),
         ("oneplus", "oplus"),
         ("huawei", "huawei"),
-        ("honor", "huawei"),
+        ("honor", "google"),
     ];
     for (still, ext) in [
         (jpeg(&[]), "jpg"),
@@ -61,6 +61,11 @@ fn round_trip_all_envelopes_and_still_types() {
         for (target, expected) in cases {
             let bytes = pack(&still, &mp4, Some(432123), target).unwrap();
             let m = inspect(&bytes).unwrap();
+            let expected = if target == "honor" && ext != "jpg" {
+                "huawei"
+            } else {
+                expected
+            };
             assert_eq!(m.format, expected);
             assert_eq!(still_extension(&bytes), Some(ext));
             assert_eq!(m.timestamp_us, Some(432123));
@@ -196,7 +201,9 @@ fn vendor_directories_and_bounded_extended_atom() {
         &vivo,
         &format!(r#"GCamera:MicroVideoOffset="{offset}""#)
     ));
-    let huawei = pack(&still, &movie, None, "honor").unwrap();
+    let honor = pack(&still, &movie, None, "honor").unwrap();
+    assert_eq!(honor, pack(&still, &movie, None, "google").unwrap());
+    let huawei = pack(&still, &movie, None, "huawei").unwrap();
     assert!(huawei[huawei.len() - 20..].starts_with(b"LIVE_"));
 }
 

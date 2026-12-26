@@ -119,19 +119,11 @@ impl Layout {
         })
     }
 
-    fn tiff_xmp(&self, d: &[u8]) -> Option<(IfdEntry, Range<usize>)> {
-        let tiff = self.exif.clone()?;
-        let entry = IfdEntry::read(&d[tiff.clone()], 700)?;
-        let field = entry.bytes(&d[tiff.clone()])?;
-        Some((entry, field.start + tiff.start..field.end + tiff.start))
-    }
-
     pub fn xmp<'a>(&self, d: &'a [u8]) -> Option<&'a [u8]> {
         if let Some(r) = self.packet.as_ref() {
             return d.get(r.start + 4 + XMP.len()..r.end);
         }
-        let (_, xmp) = self.tiff_xmp(d)?;
-        d.get(xmp)
+        embedded_xmp(d.get(self.exif.clone()?)?)
     }
 
     pub fn write(&self, d: &[u8], xml: &str) -> Result<Vec<u8>, String> {
@@ -139,21 +131,9 @@ impl Layout {
             .map_err(|_| "XMP does not fit in a JPEG APP1 segment")?;
         let mut clean = d[..self.end].to_vec();
         if let Some(r) = &self.exif {
-            repair_thumbnail(&mut clean[r.clone()]);
-        }
-        // Some cameras duplicate the motion packet in TIFF tag 700. Retire
-        // that IFD entry without shifting any pointed-to Exif data.
-        if let (Some(tiff), Some((entry, field))) = (&self.exif, self.tiff_xmp(d)) {
-            let data = &d[field.clone()];
-            if memmem::find(data, b"MotionPhoto").is_some()
-                || memmem::find(data, b"MicroVideo").is_some()
-            {
-                if !data.starts_with(b"<") || field.start < tiff.start + entry.end {
-                    return Err("Unsafe Exif XMP layout".into());
-                }
-                clean[field].fill(b' ');
-                entry.remove(&mut clean[tiff.clone()]);
-            }
+            let tiff = &mut clean[r.clone()];
+            repair_thumbnail(tiff);
+            retire_xmp(tiff)?;
         }
         let r = self.packet.clone().unwrap_or(self.insert..self.insert);
         let mut out = Vec::with_capacity(self.end - r.len() + len as usize + 2);
@@ -303,20 +283,98 @@ pub(crate) fn relocate_mpf(
 pub(crate) fn embedded_xmp(tiff: &[u8]) -> Option<&[u8]> {
     tiff.get(IfdEntry::read(tiff, 700)?.bytes(tiff)?)
 }
+
+// Apple pairing tools may append a new IFD0 after the original XMP. Either
+// order is valid. Check the two ranges we edit against the reachable Exif
+// directories, external values and thumbnail before changing any bytes.
+fn isolated_xmp(tiff: &[u8], entry: &IfdEntry, field: &Range<usize>) -> Option<()> {
+    let le = entry.little;
+    if entry.start < 8 || field.start < 8 || !matches!(short(tiff, entry.tag + 2, le)?, 1 | 2 | 7) {
+        return None;
+    }
+    let check = |pos: usize, len: usize| {
+        let end = pos.checked_add(len)?;
+        (pos >= 8
+            && end <= tiff.len()
+            && (end <= field.start || pos >= field.end)
+            && (end <= entry.start || pos >= entry.end))
+            .then_some(())
+    };
+    if field.start < entry.end && entry.start < field.end {
+        return None;
+    }
+    let mut pending = vec![entry.start];
+    // Limit the total directory work even for cyclic or aliased links.
+    let mut budget = tiff.len();
+    while let Some(start) = pending.pop() {
+        if start == 0 {
+            continue;
+        }
+        let bytes = 6 + 12 * usize::from(short(tiff, start, le)?);
+        budget = budget.checked_sub(bytes)?;
+        if start != entry.start {
+            check(start, bytes)?;
+        }
+        let link = start.checked_add(bytes - 4)?;
+        pending.push(long(tiff, link, le)?);
+        let mut thumb = None;
+        let mut length = None;
+        for pos in (start + 2..link).step_by(12) {
+            if pos == entry.tag {
+                continue;
+            }
+            let key = short(tiff, pos, le)?;
+            let kind = short(tiff, pos + 2, le)?;
+            let count = long(tiff, pos + 4, le)?;
+            let value = long(tiff, pos + 8, le)?;
+            let width = match kind {
+                1 | 2 | 6 | 7 | 129 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 | 13 => 4,
+                5 | 10 | 12 => 8,
+                _ => return None,
+            };
+            let size = count.checked_mul(width)?;
+            if size > 4 {
+                check(value, size)?;
+            }
+            match key {
+                // Exif, GPS, interoperability and single SubIFD links.
+                0x8769 | 0x8825 | 0xa005 | 0x014a if count == 1 && matches!(kind, 4 | 13) => {
+                    pending.push(value)
+                }
+                513 if count == 1 && kind == 4 && thumb.is_none() => thumb = Some(value),
+                514 if count == 1 && kind == 4 && length.is_none() => length = Some(value),
+                // Ambiguous links, strip/tile arrays and duplicate XMP.
+                0x8769 | 0x8825 | 0xa005 | 0x014a | 273 | 324 | 513 | 514 | 700 => return None,
+                _ => (),
+            }
+        }
+        match (thumb, length) {
+            (Some(pos), Some(len)) => check(pos, len)?,
+            (None, None) => (),
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+// Some cameras duplicate the motion packet in TIFF tag 700. Retire
+// that IFD entry without shifting any pointed-to Exif data.
 pub(crate) fn retire_xmp(tiff: &mut [u8]) -> Result<bool, String> {
     let Some(entry) = IfdEntry::read(tiff, 700) else {
         return Ok(false);
     };
-    let Some(field) = entry.bytes(tiff) else {
-        return Ok(false);
-    };
+    let error = "Unsafe Exif XMP layout";
+    let field = entry.bytes(tiff).ok_or(error)?;
     let data = &tiff[field.clone()];
     if memmem::find(data, b"MotionPhoto").is_none() && memmem::find(data, b"MicroVideo").is_none() {
         return Ok(false);
     }
-    if !data.starts_with(b"<") || field.start < entry.end {
-        return Err("Unsafe Exif XMP layout".into());
+    if !data.starts_with(b"<") {
+        return Err(error.into());
     }
+    isolated_xmp(tiff, &entry, &field).ok_or(error)?;
     tiff[field].fill(b' ');
     entry.remove(tiff);
     Ok(true)
@@ -386,4 +444,92 @@ fn only_disconnect_broken_thumbnail() {
     d[51] = 69;
     assert!(repair_thumbnail(&mut d));
     assert_eq!(&d[10..14], &[0; 4]);
+}
+
+#[cfg(test)]
+mod exif_xmp_tests {
+    use super::*;
+
+    // A pairing tool appends new directories without moving the XMP, MakerNote
+    // or thumbnail. Exercise both byte orders and both orders of XMP and IFD0.
+    fn paired(little: bool, before: bool) -> Vec<u8> {
+        let short = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let long = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let tag = |key, ty, n, value| {
+            [short(key).as_slice(), &short(ty), &long(n), &long(value)].concat()
+        };
+        let xml = b"<MotionPhoto/>";
+        let mut d = if little { b"II" } else { b"MM" }.to_vec();
+        d.extend(short(42));
+        d.extend(long(32));
+        d.extend(xml);
+        d.extend(b"maker-note");
+        d.extend(short(2));
+        d.extend(tag(700, 1, xml.len() as u32, if before { 8 } else { 114 }));
+        d.extend(tag(0x8769, 4, 1, 62));
+        d.extend(long(80));
+        d.extend(short(1));
+        d.extend(tag(0x927c, 7, 10, 22));
+        d.extend(long(0));
+        d.extend(short(2));
+        d.extend(tag(513, 4, 1, 110));
+        d.extend(tag(514, 4, 1, 4));
+        d.extend(long(0));
+        d.extend(b"jpeg");
+        if !before {
+            d[8..22].fill(0);
+            d.extend(xml);
+        }
+        d
+    }
+
+    #[test]
+    fn retire_before_or_after_root_without_relocating_external_data() {
+        for little in [false, true] {
+            for before in [false, true] {
+                let mut d = paired(little, before);
+                let original = d.clone();
+                assert_eq!(embedded_xmp(&d).unwrap(), b"<MotionPhoto/>");
+                assert_eq!(retire_xmp(&mut d), Ok(true));
+                assert_eq!(retire_xmp(&mut d), Ok(false));
+                assert!(embedded_xmp(&d).is_none());
+                assert!(memmem::find(&d, b"MotionPhoto").is_none());
+                assert_eq!(&d[22..32], b"maker-note");
+                assert_eq!(&d[34..50], &original[46..62]);
+                assert_eq!(&d[62..114], &original[62..114]);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_or_malformed_fields_leave_exif_untouched() {
+        for (offset, bad) in [
+            (38, 25u32),    // overlap root
+            (38, u32::MAX), // invalid size
+            (42, u32::MAX), // invalid offset
+            (54, 8),        // Exif directory inside XMP
+            (58, 32),       // cyclic thumbnail link
+            (72, 21),       // MakerNote overlaps last byte of XMP
+            (72, 34),       // MakerNote overlaps IFD0
+            (90, 10),       // thumbnail overlaps XMP
+        ] {
+            let mut d = paired(false, true);
+            d[offset..offset + 4].copy_from_slice(&bad.to_be_bytes());
+            let original = d.clone();
+            assert!(retire_xmp(&mut d).is_err(), "offset {offset}");
+            assert_eq!(d, original);
+        }
+    }
 }

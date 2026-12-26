@@ -163,6 +163,9 @@ pub struct Motion {
     pub still_end: u64,
     pub timestamp_us: Option<u64>,
     pub format: String,
+    /// Targets whose required tags and envelope match the verified movie.
+    /// A detected profile name alone is insufficient for lossless passthrough.
+    pub direct_targets: &'static [&'static str],
 }
 
 /// A standalone movie has a video MIME type and no embedded motion descriptor.
@@ -175,6 +178,7 @@ pub struct Info {
     pub timestamp_us: Option<u64>,
     pub video_mime: Option<&'static str>,
     pub motion: Option<Motion>,
+    pub audio: crate::audio::Audio,
 }
 
 enum Still {
@@ -253,6 +257,7 @@ fn inspect_inner(input: &mut File) -> Internal<Info> {
         if let Some((motion, clip)) = video::embedded(input, &still, size)? {
             info.timestamp_us = motion.timestamp_us;
             info.video_mime = Some(clip.mime);
+            info.audio = crate::audio::inspect(&clip.index);
             info.motion = Some(motion);
         }
         return Ok(info);
@@ -260,6 +265,7 @@ fn inspect_inner(input: &mut File) -> Internal<Info> {
     if let Some(clip) = Clip::read(input, 0..size, false)?.filter(|c| c.range.end == size) {
         return Ok(Info {
             identifier: clip.id(),
+            audio: crate::audio::inspect(&clip.index),
             timestamp_us: clip.time(input)?,
             video_mime: Some(clip.mime),
             ..Info::default()
@@ -331,7 +337,6 @@ pub fn pack(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     checked(input, video, |input, mut video| {
-        let profile = Profile::from_target(target)?;
         let Source {
             still,
             clip,
@@ -341,6 +346,7 @@ pub fn pack(
             return Err("Timestamp exceeds the XMP signed long range".into());
         }
         let heif = matches!(still, Still::Heif(_));
+        let profile = Profile::from_target(target, heif)?;
         let len = clip.range.end - clip.range.start;
         let prefix = if profile == Profile::Samsung && !heif {
             vendors::SEF_PREFIX

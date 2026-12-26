@@ -104,6 +104,7 @@ fn all_profiles_extract_preview_and_repack() {
             assert_eq!(info.timestamp_us, Some(765432));
             let m = info.motion.unwrap();
             assert_eq!(m.format, memory.format);
+            assert!(m.direct_targets.contains(&target), "{name} {target} {m:?}");
             assert_eq!(m.video, memory.video.start as u64..memory.video.end as u64);
             let (mut photo, mut video) = (Vec::new(), Vec::new());
             stream::extract(&mut packed, &mut photo, &mut video).unwrap();
@@ -461,4 +462,73 @@ fn large_still_widens_item_bases_without_moving_existing_samples() {
     let mut payload = [0; 5];
     packed.0.read_exact(&mut payload).unwrap();
     assert_eq!(&payload, b"image");
+}
+
+#[test]
+fn cross_brand_exports_preserve_clip_and_can_be_saved_without_another_rewrite() {
+    let tmp = Temp::new();
+    let mut clip = tmp.file("source.mov", &[]);
+    movie(&mut clip, false, 0);
+    let original = fs::read(tmp.0.join("source.mov")).unwrap();
+    let mut still = tmp.file("image.jpg", JPEG);
+    let targets = [
+        "google", "samsung", "vivo", "xiaomi", "oppo", "oneplus", "honor", "huawei",
+    ];
+    for source in targets {
+        let mut bytes = Vec::new();
+        stream::pack(
+            &mut still,
+            Some(&mut clip),
+            Some(120000),
+            source,
+            &mut bytes,
+        )
+        .unwrap();
+        let mut photo = tmp.file(source, &bytes);
+        for target in targets {
+            let mut converted = Vec::new();
+            stream::pack(&mut photo, None, None, target, &mut converted).unwrap();
+            let mut file = tmp.file(&format!("{source}-{target}"), &converted);
+            let info = stream::inspect(&mut file).unwrap();
+            let m = info.motion.unwrap();
+            assert!(m.direct_targets.contains(&target), "{source} to {target}");
+            assert_eq!(m.timestamp_us, Some(120000));
+            assert_eq!(
+                &converted[m.video.start as usize..m.video.end as usize],
+                original
+            );
+        }
+    }
+}
+
+#[test]
+fn recovered_movie_without_correct_vendor_offset_requires_repair() {
+    let tmp = Temp::new();
+    let mut clip = tmp.file("clip", &[]);
+    movie(&mut clip, false, 0);
+    let mut image = tmp.file("plain", JPEG);
+    for (target, key) in [
+        ("vivo", "MicroVideoOffset"),
+        ("xiaomi", "MicroVideoOffset"),
+        ("oppo", "VideoLength"),
+        ("samsung", "SEFT"),
+    ] {
+        let mut bytes = Vec::new();
+        stream::pack(&mut image, Some(&mut clip), Some(3000), target, &mut bytes).unwrap();
+        let pos = memchr::memmem::find(&bytes, key.as_bytes()).unwrap();
+        if target == "samsung" {
+            // Break the SEF table's back-reference, leaving the movie intact.
+            bytes[pos - 24] ^= 1;
+        } else {
+            bytes[pos + key.len() + 2] = b'0';
+        }
+        let mut file = tmp.file(target, &bytes);
+        let m = stream::inspect(&mut file).unwrap().motion.unwrap();
+        assert!(!m.direct_targets.contains(&target));
+        let mut fixed = Vec::new();
+        stream::pack(&mut file, None, None, target, &mut fixed).unwrap();
+        let mut repaired = tmp.file(&format!("{target}-fixed"), &fixed);
+        let m = stream::inspect(&mut repaired).unwrap().motion.unwrap();
+        assert!(m.direct_targets.contains(&target));
+    }
 }

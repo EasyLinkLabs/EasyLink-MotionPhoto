@@ -5,6 +5,7 @@
 //! Media streams are kept compressed. Inspection checks container structure,
 //! not the decodability of each video frame.
 pub mod apple;
+pub mod audio;
 mod heic;
 mod iso;
 mod jpeg;
@@ -37,13 +38,16 @@ enum Profile {
     Huawei,
 }
 impl Profile {
-    fn from_target(target: &str) -> Result<Self, String> {
+    fn from_target(target: &str, heif: bool) -> Result<Self, String> {
         match target.to_ascii_lowercase().as_str() {
             "google" | "pixel" | "android" => Ok(Self::Google),
             "xiaomi" => Ok(Self::Legacy),
             "samsung" => Ok(Self::Samsung),
             "vivo" => Ok(Self::Vivo),
             "oppo" | "oneplus" | "oplus" => Ok(Self::Oplus),
+            // Newer Honor galleries accept standard Motion Photo JPEGs.
+            // Keep LIVE_ for HEIF and as an explicit Huawei fallback.
+            "honor" if !heif => Ok(Self::Google),
             "huawei" | "honor" => Ok(Self::Huawei),
             _ => Err(format!("Unsupported motion target {target:?}")),
         }
@@ -259,7 +263,6 @@ pub fn pack(
     timestamp_us: Option<u64>,
     target: &str,
 ) -> Result<Vec<u8>, String> {
-    let profile = Profile::from_target(target)?;
     if timestamp_us.is_some_and(|n| n > i64::MAX as u64) {
         return Err("Timestamp exceeds the XMP signed long range".into());
     }
@@ -271,6 +274,7 @@ pub fn pack(
         still
     };
     let heif = heic::mime(still).is_some();
+    let profile = Profile::from_target(target, heif)?;
     let prefix = if profile == Profile::Samsung && !heif {
         vendors::SEF_PREFIX
     } else {
